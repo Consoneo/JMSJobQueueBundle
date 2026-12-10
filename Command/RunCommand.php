@@ -35,6 +35,9 @@ use Symfony\Component\Process\Process;
 
 class RunCommand extends Command
 {
+    /** Au-delà, un job `running` sans mise à jour de checkedAt a perdu son worker (cf. CleanUpCommand). */
+    private const STALE_JOB_MAX_AGE = '5 minutes';
+
     private string $env;
     private string $app;
     private bool $verbose;
@@ -402,13 +405,20 @@ class RunCommand extends Command
      * where it might be terminated abruptly (like a PHP segfault, a SIGTERM signal, etc.).
      *
      * In such an error condition, these jobs are cleaned-up on restart of this command.
+     *
+     * Fork Consoneo (C2E-14424) : le nom par défaut du worker est hostname-pid, et un worker
+     * relancé (Supervisor, pod k8s remplacé) n'a jamais le nom de son prédécesseur : chercher
+     * seulement `workerName = :worker` ne retrouvait pas ses orphelins. On prend aussi tout job
+     * `running` dont le worker ne donne plus signe de vie : un worker vivant met à jour checkedAt
+     * à chaque tour de boucle (checkRunningJobs), le seuil est celui de CleanUpCommand.
      */
     private function cleanUpStaleJobs($workerName): void
     {
         /** @var Job[] $staleJobs */
-        $staleJobs = $this->getEntityManager()->createQuery("SELECT j FROM ".Job::class." j WHERE j.state = :running AND (j.workerName = :worker OR j.workerName IS NULL)")
+        $staleJobs = $this->getEntityManager()->createQuery("SELECT j FROM ".Job::class." j WHERE j.state = :running AND (j.workerName = :worker OR j.workerName IS NULL OR j.checkedAt < :maxAge)")
             ->setParameter('worker', $workerName)
             ->setParameter('running', Job::STATE_RUNNING)
+            ->setParameter('maxAge', new \DateTime('-'.self::STALE_JOB_MAX_AGE), 'datetime')
             ->getResult();
 
         foreach ($staleJobs as $job) {
@@ -420,7 +430,9 @@ class RunCommand extends Command
             }
 
             $args = $this->getBasicCommandLineArgs();
-            $args[] = 'jms-job-queue:mark-incomplete';
+            // Fork Consoneo (C2E-14424) : la commande s'appelle mark-job-incomplete
+            // (MarkJobIncompleteCommand) ; l'ancien nom échouait à chaque démarrage.
+            $args[] = 'jms-job-queue:mark-job-incomplete';
             $args[] = $job->getId();
 
             // We use a separate process to clean up.
